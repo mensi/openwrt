@@ -10,9 +10,9 @@
  * The driver follows the kernel's routes through the FIB notifier and its
  * neighbours through the netevent notifier, and mirrors the routes whose
  * gateway sits behind a switch port into the switch, which then routes their
- * packets without the CPU. A directly connected IPv6 unicast /128, and
- * on RTL838x and RTL839x also an IPv4 unicast /32, can use the destination
- * itself as the next hop. Only the local and main tables are taken.
+ * packets without the CPU. A directly connected IPv6 unicast /128 or
+ * IPv4 unicast /32 can use the destination itself as the next hop. Only
+ * the local and main tables are taken.
  *
  * Hardware logic. The families route in one of two ways (use_l3_tables in
  * struct otto_l3_config):
@@ -2635,9 +2635,8 @@ static void otto_l3_route_update_hw(struct otto_l3_ctrl *ctrl, struct otto_l3_ro
 
 	/* A next hop with no port delivers the frame twice, so where the
 	 * route entry can trap, let the CPU route it alone until an update
-	 * brings one, the way otto_l3_fib_add_v4() treats a host route
-	 * with no gateway. A family that routes through a PIE rule keeps
-	 * the rule it had.
+	 * brings one. A family that routes through a PIE rule keeps the
+	 * rule it had.
 	 */
 	no_port = ctrl->cfg->use_l3_tables &&
 		  r->nh.port == priv->r->port_ignore;
@@ -4296,21 +4295,19 @@ static struct otto_l3_route *otto_l3_fib_trap_v4(struct otto_l3_ctrl *ctrl,
 }
 
 /* A link-scope /32 has just one ARP neighbour. Keep connected prefixes,
- * addresses of the switch and routes with their own MTU on the CPU. Only
- * the PIE families use this path, leaving the RTL930x host table alone.
+ * addresses of the switch and routes with their own MTU on the CPU.
  */
-static __be32 otto_l3_fib_v4_nexthop(const struct otto_l3_ctrl *ctrl,
-				      const struct fib_entry_notifier_info *info,
-				      const struct fib_nh *nh)
+static __be32 otto_l3_fib_v4_nexthop(const struct fib_entry_notifier_info *info,
+				     const struct fib_nh *nh)
 {
 	__be32 dst = htonl(info->dst);
 
 	if (nh->fib_nh_gw_family || nh->fib_nh_gw4)
 		return nh->fib_nh_gw4;
 
-	if (ctrl->cfg->use_l3_tables || info->tb_id != RT_TABLE_MAIN ||
-	    info->type != RTN_UNICAST || info->dst_len != 32 ||
-	    info->fi->fib_scope != RT_SCOPE_LINK || info->fi->fib_mtu)
+	if (info->tb_id != RT_TABLE_MAIN || info->type != RTN_UNICAST ||
+	    info->dst_len != 32 || info->fi->fib_scope != RT_SCOPE_LINK ||
+	    info->fi->fib_mtu)
 		return 0;
 
 	if (ipv4_is_multicast(dst) || ipv4_is_lbcast(dst) ||
@@ -4320,25 +4317,27 @@ static __be32 otto_l3_fib_v4_nexthop(const struct otto_l3_ctrl *ctrl,
 	return dst;
 }
 
-static void otto_l3_route_trap_new(struct otto_l3_ctrl *ctrl, struct otto_l3_route *r)
+static int otto_l3_route_trap_new(struct otto_l3_ctrl *ctrl, struct otto_l3_route *r)
 {
+	int err;
+
 	r->attr.valid = true;
 	r->attr.action = ROUTE_ACT_TRAP2CPU;
 
-	if (otto_l3_route_install(ctrl, r))
-		otto_l3_fib4_flags_set(ctrl, r, false, false, true);
-	else
+	err = otto_l3_route_install(ctrl, r);
+	if (!err)
 		otto_l3_fib4_flags_set(ctrl, r, false, true, false);
+
+	return err;
 }
 
 static int otto_l3_fib_add_v4(struct otto_l3_ctrl *ctrl, struct fib_entry_notifier_info *info)
 {
-	struct otto_dsa_priv *priv = ctrl->priv;
 	struct otto_l3_route *route;
 	struct net_device *ndev;
+	int port, vlan, err;
 	struct in6_addr gw;
 	struct fib_nh *nh;
-	int port, vlan;
 
 	/* A route through a nexthop object has no nexthop array to read, a
 	 * blackhole, unreachable or prohibit route has no device behind its
@@ -4462,19 +4461,6 @@ static int otto_l3_fib_add_v4(struct otto_l3_ctrl *ctrl, struct fib_entry_notifi
 		route->nh.if_id = otto_l3_alloc_egress_intf(ctrl, mac, vlan, ROUTE_MTU_ID);
 		if (route->nh.if_id < 0)
 			goto out_free_rmac;
-
-		if (!nh->fib_nh_gw4 && route->is_host_route) {
-			route->nh.mac = mac;
-			route->nh.port = priv->r->port_ignore;
-			route->attr.valid = true;
-			route->attr.action = ROUTE_ACT_TRAP2CPU;
-			route->attr.type = ROUTE_TYPE_IP4UC;
-
-			if (otto_l3_route_install(ctrl, route))
-				goto out_free_rt;
-
-			otto_l3_fib4_flags_set(ctrl, route, false, true, false);
-		}
 	}
 
 	/* Until the gateway answers, or for good where there is none, a shorter
@@ -4483,21 +4469,20 @@ static int otto_l3_fib_add_v4(struct otto_l3_ctrl *ctrl, struct fib_entry_notifi
 	 * turns it into a forwarding one once the gateway resolves. The next
 	 * hop index stays zero until then, as on any entry that only traps.
 	 */
-	if (nh->fib_nh_gw4 || !route->is_host_route) {
-		otto_l3_route_trap_new(ctrl, route);
-		/* A failed PIE placement owns no row. Do not consume a
-		 * software route ID or resolve its gateway while full.
-		 */
-		if (ctrl->cfg->fib_guard && route->row < FIRST_PREFIX_ROW)
+	err = otto_l3_route_trap_new(ctrl, route);
+	if (err) {
+		if (route->is_host_route ||
+		    (ctrl->cfg->fib_guard && route->row < FIRST_PREFIX_ROW))
 			goto out_free_rt;
+		otto_l3_fib4_flags_set(ctrl, route, false, false, true);
 	}
 
 	/* Publish a direct neighbour only after the trap is in place.
 	 * A failed placement or write must not let an ARP notification
 	 * turn this route into a forwarding entry.
 	 */
-	if (!nh->fib_nh_gw4 && route->row >= FIRST_PREFIX_ROW && !route->row_reserved)
-		route->gw_ip.s6_addr32[3] = otto_l3_fib_v4_nexthop(ctrl, info, nh);
+	if (!nh->fib_nh_gw4 && !err)
+		route->gw_ip.s6_addr32[3] = otto_l3_fib_v4_nexthop(info, nh);
 
 	if (route->gw_ip.s6_addr32[3])
 		otto_l3_port_gw_resolve(ctrl, route, ndev, &arp_tbl, &route->gw_ip);
@@ -4554,7 +4539,7 @@ static bool otto_l3_fib_del_v4(struct otto_l3_ctrl *ctrl,
 		return true;
 	}
 
-	ipv6_addr_set_v4mapped(otto_l3_fib_v4_nexthop(ctrl, info, nh), &gw);
+	ipv6_addr_set_v4mapped(otto_l3_fib_v4_nexthop(info, nh), &gw);
 
 	if (!route || !ipv6_addr_equal(&route->gw_ip, &gw)) {
 		dev_err(ctrl->dev, "no route %pI4/%d via %pI4\n",
