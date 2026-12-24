@@ -1311,6 +1311,7 @@ int otto_vlan_port_add(struct dsa_switch *ds, int port,
 
 	mutex_unlock(&priv->reg_mutex);
 	otto_fdb_vlan_macs_changed(priv);
+	otto_l3_isolation_changed(priv);
 
 	return 0;
 }
@@ -1375,6 +1376,7 @@ int otto_vlan_port_del(struct dsa_switch *ds, int port,
 
 	mutex_unlock(&priv->reg_mutex);
 	otto_fdb_vlan_macs_changed(priv);
+	otto_l3_isolation_changed(priv);
 
 	/* The bridge forgets what it has learnt there as well */
 	if (dsa_is_user_port(ds, port))

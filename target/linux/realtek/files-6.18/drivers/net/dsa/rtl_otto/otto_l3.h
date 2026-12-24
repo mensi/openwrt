@@ -166,8 +166,7 @@ struct otto_l3_config {
 	/* DMAC entries the next hop field of an L2 entry can name, at most MAX_DMACS */
 	int n_dmacs;
 	int (*host_route_write)(struct otto_l3_ctrl *ctrl, int idx, struct otto_l3_route *rt);
-	void (*get_router_mac)(struct otto_l3_ctrl *ctrl, u32 idx, struct otto_l3_router_mac *m);
-	void (*set_router_mac)(struct otto_l3_ctrl *ctrl, u32 idx, struct otto_l3_router_mac *m);
+	int (*set_router_mac)(struct otto_l3_ctrl *ctrl, u32 idx, struct otto_l3_router_mac *m);
 	void (*get_nexthop)(struct otto_l3_ctrl *ctrl, int idx, u16 *dmac_id, u16 *interface);
 	int (*set_nexthop)(struct otto_l3_ctrl *ctrl, int idx, u16 dmac_id, u16 interface);
 	int (*route_lookup_hw)(struct otto_l3_ctrl *ctrl, struct otto_l3_route *rt);
@@ -239,8 +238,10 @@ struct otto_l3_ctrl {
 	int gate_rules;		/* how many, or -1 when unknown */
 	u64 gate_tag_ports;	/* ports it traps the other tagged frames of */
 	u64 gate_any_ports;	/* ports it traps the other frames of */
+	struct otto_l3_router_mac rmac_want[MAX_ROUTER_MACS];
+	struct otto_l3_router_mac rmac_have[MAX_ROUTER_MACS];
+	bool rmac_synced;
 	struct list_head routes_list;
-	struct list_head rmac_devs;	/* devices router MACs follow */
 	DECLARE_BITMAP(route_use_bm, MAX_ROUTES);
 	DECLARE_BITMAP(host_route_use_bm, MAX_HOST_ROUTES);
 	struct otto_l3_intf interfaces[MAX_SMACS];
@@ -249,7 +250,6 @@ struct otto_l3_ctrl {
 	unsigned int *dmac_refs;		/* routes holding each */
 	u64 switch_macs[MAX_SWITCH_MACS];	/* MAC of each switch MAC entry */
 	unsigned int switch_mac_refs[MAX_SWITCH_MACS];	/* routes holding each */
-	DECLARE_BITMAP(router_mac_bm, MAX_ROUTER_MACS);	/* entries written here */
 	bool prefix_rows_stale;	/* a move failed, the rows are not where we say */
 	bool v4_fwd_off;	/* IPv4 forwarding stays in software */
 	bool v6_fwd_off;	/* IPv6 forwarding stays in software */

@@ -57,6 +57,11 @@
 
 #define RTL930X_PIE_BLK_PHASE_CTRL		(0xA5A4)
 #define RTL931X_PIE_BLK_PHASE_CTRL		(0x4184)
+#define RTL930X_PIE_TMPLTE_CTRL(t)		(0xA5A8 + ((t) - 5) * 12)
+#define RTL930X_PIE_BLK_GROUP_CTRL(block)	(0xA5E4 + ((block) << 2))
+#define RTL930X_PIE_CTRL			(0xA77C)
+#define RTL930X_PIE_CTRL_V_TMPLTE0_IOTAG_FMT	BIT(25)
+#define RTL930X_PIE_CTRL_V_TMPLTE0_IOTAG_SEL	GENMASK(15, 14)
 
 #define N_FIXED_FIELDS 12
 #define N_FIXED_FIELDS_RTL931X 14
@@ -80,7 +85,7 @@ static int otto_pie_find_free_slot(struct otto_dsa_priv *priv, int block)
 	return idx;
 }
 
-/* Set up a user template on RTL838x or RTL839x from the IDs of its 12 fields */
+/* Set up a user template on RTL838x, RTL839x or RTL930x from the IDs of its 12 fields */
 static int otto_pie_user_template_write(struct otto_dsa_priv *priv, u32 reg, const u8 *fields)
 {
 	u32 w[3] = {};
@@ -124,13 +129,31 @@ int otto_pie_83xx_l3_rule_write(struct otto_dsa_priv *priv, int row, struct pie_
 
 /* The tag gate precedes any temporary traps and L3 routes, so that it comes
  * before any route rule. Its rules match the source port and the VID of the
- * tag (template 0), and one that is not valid empties its entry.
+ * tag (the gate block's template), and one that is not valid empties its entry.
  */
-int otto_pie_83xx_gate_rule_write(struct otto_dsa_priv *priv, int i, struct pie_rule *pr)
+int otto_pie_gate_rule_write(struct otto_dsa_priv *priv, int i, struct pie_rule *pr)
 {
-	int idx = priv->pie->l3_first - priv->pie->hold_rules - priv->pie->gate_rules + i;
+	int idx = priv->pie->gate_first + i;
 
 	if (i < 0 || i >= priv->pie->gate_rules)
+		return -EINVAL;
+
+	if (!pr->valid) {
+		guard(mutex)(&priv->pie_mutex);
+		return priv->pie->rule_write(priv, idx, pr);
+	}
+
+	return priv->pie->rule_install(priv, pr, idx);
+}
+
+/* Writes the separate PHASE_IACL tag-gate trap rule on families that match
+ * original VLAN tags in PHASE_VACL and pass metadata into PHASE_IACL.
+ */
+int otto_pie_gate_trap_write(struct otto_dsa_priv *priv, struct pie_rule *pr)
+{
+	int idx = priv->pie->gate_trap_idx;
+
+	if (idx <= 0)
 		return -EINVAL;
 
 	if (!pr->valid) {
@@ -1266,6 +1289,7 @@ static int otto_pie_838x_init(struct otto_dsa_priv *priv)
 
 const struct otto_pie_cfg otto_pie_838x_cfg = {
 	.cls_flower = true,
+	.gate_first = RTL838X_GATE_FIRST * PIE_BLOCK_SIZE,
 	.gate_rules = 2 * PIE_BLOCK_SIZE,	/* a logical block */
 	.hold_rules = 2 * PIE_BLOCK_SIZE,
 	.l3_first = RTL838X_PREFIX_FIRST * PIE_BLOCK_SIZE,
@@ -2237,6 +2261,7 @@ static int otto_pie_839x_init(struct otto_dsa_priv *priv)
 
 const struct otto_pie_cfg otto_pie_839x_cfg = {
 	.cls_flower = true,
+	.gate_first = (RTL839X_HOLD_FIRST - 1) * PIE_BLOCK_SIZE,
 	.gate_rules = PIE_BLOCK_SIZE,
 	.hold_rules = 2 * PIE_BLOCK_SIZE,
 	.l3_first = RTL839X_PREFIX_FIRST * PIE_BLOCK_SIZE,
@@ -2251,6 +2276,13 @@ const struct otto_pie_cfg otto_pie_839x_cfg = {
 };
 
 /* RTL930X */
+
+/* Blocks 14 (PHASE_VACL allow) and 15 (PHASE_IACL trap) hold the tag gate;
+ * blocks 3..13 stay free for fasttrack.
+ */
+#define RTL930X_GATE_VACL_BLOCK	14
+#define RTL930X_GATE_IACL_BLOCK	15
+#define RTL930X_GATE_TEMPLATE	9
 
 /* Definition of the RTL930X-specific template field IDs as used in the PIE */
 enum rtl930x_template_field_id {
@@ -2304,6 +2336,7 @@ enum rtl930x_template_field_id {
 	RTL930X_TEMPLATE_FIELD_META_DATA = 47,
 	RTL930X_TEMPLATE_FIELD_SRC_FWD_VID = 48,
 	RTL930X_TEMPLATE_FIELD_SLP = 49,
+	RTL930X_TEMPLATE_FIELD_NONE = 0x3f,
 };
 
 /* The meaning of RTL930X_TEMPLATE_FIELD_VLAN depends on phase and the configuration in
@@ -2343,6 +2376,28 @@ static enum rtl930x_template_field_id rtl930x_fixed_templates[RTL930X_N_FIXED_TE
 	},
 };
 
+/* User template for the PHASE_IACL tag-gate trap: VACL metadata and
+ * VACL hit info plus SPM0/SPM1 (hardware requires slots 10 and 11).
+ */
+static const enum rtl930x_template_field_id rtl930x_gate_template[N_FIXED_FIELDS] = {
+	RTL930X_TEMPLATE_FIELD_META_DATA, RTL930X_TEMPLATE_FIELD_PKT_INFO,
+	RTL930X_TEMPLATE_FIELD_NONE, RTL930X_TEMPLATE_FIELD_NONE,
+	RTL930X_TEMPLATE_FIELD_NONE, RTL930X_TEMPLATE_FIELD_NONE,
+	RTL930X_TEMPLATE_FIELD_NONE, RTL930X_TEMPLATE_FIELD_NONE,
+	RTL930X_TEMPLATE_FIELD_NONE, RTL930X_TEMPLATE_FIELD_NONE,
+	RTL930X_TEMPLATE_FIELD_SPM0, RTL930X_TEMPLATE_FIELD_SPM1
+};
+
+static const enum rtl930x_template_field_id *otto_pie_930x_template(int t)
+{
+	if (t >= 0 && t < ARRAY_SIZE(rtl930x_fixed_templates))
+		return rtl930x_fixed_templates[t];
+	if (t == RTL930X_GATE_TEMPLATE)
+		return rtl930x_gate_template;
+
+	return NULL;
+}
+
 static int otto_pie_930x_lookup_enable(struct otto_dsa_priv *priv, int index)
 {
 	int block = index / PIE_BLOCK_SIZE;
@@ -2361,7 +2416,8 @@ static int otto_pie_930x_lookup_enable(struct otto_dsa_priv *priv, int index)
  * on all SoCs
  * On the RTL9300 the mask fields are not word-aligend!
  */
-static void otto_pie_930x_write_templated(u32 r[], struct pie_rule *pr, enum rtl930x_template_field_id t[])
+static void otto_pie_930x_write_templated(u32 r[], struct pie_rule *pr,
+					  const enum rtl930x_template_field_id t[])
 {
 	for (int i = 0; i < N_FIXED_FIELDS; i++) {
 		enum rtl930x_template_field_id field_type = t[i];
@@ -2502,6 +2558,22 @@ static void otto_pie_930x_write_templated(u32 r[], struct pie_rule *pr, enum rtl
 			data = pr->tcp_info;
 			data_m = pr->tcp_info_m;
 			break;
+		case RTL930X_TEMPLATE_FIELD_META_DATA:
+			data = pr->meta_data;
+			data_m = pr->meta_data_m;
+			break;
+		case RTL930X_TEMPLATE_FIELD_PKT_INFO:
+			if (pr->vacl_drop_hit)
+				data |= BIT(7);
+			if (pr->vacl_drop_hit_m)
+				data_m |= BIT(7);
+			if (pr->vacl_redir_hit)
+				data |= BIT(5);
+			if (pr->vacl_redir_hit_m)
+				data_m |= BIT(5);
+			break;
+		case RTL930X_TEMPLATE_FIELD_NONE:
+			break;
 		case RTL930X_TEMPLATE_FIELD_RANGE_CHK:
 			pr_debug("RTL930X_TEMPLATE_FIELD_RANGE_CHK: not configured\n");
 			break;
@@ -2572,13 +2644,15 @@ static void otto_pie_930x_write_action(u32 r[],  struct pie_rule *pr)
 		r[14] |= BIT(24) | BIT(25) | BIT(26); /* Do Green, Yellow and Red drops */
 		/* Actually DROP, not PERMIT in Green / Yellow / Red */
 		r[14] |= BIT(23) | BIT(22) | BIT(21);
-	} else {
-		r[14] |= pr->fwd_sel ? BIT(27) : 0;
+	} else if (pr->fwd_sel) {
+		r[14] |= BIT(27);
 		r[14] |= pr->fwd_act << 18;
-		r[14] |= BIT(14); /* We overwrite any drop */
+		if (pr->phase == PHASE_VACL)
+			r[14] |= BIT(14); /* We overwrite any drop */
 	}
 	if (pr->phase == PHASE_VACL)
 		r[14] |= pr->fwd_sa_lrn ? BIT(15) : 0;
+	r[13] |= pr->meta_data_sel ? BIT(6) : 0;
 	r[13] |= pr->bypass_sel ? BIT(5) : 0;
 	r[13] |= pr->nopri_sel ? BIT(4) : 0;
 	r[13] |= pr->tagst_sel ? BIT(3) : 0;
@@ -2600,6 +2674,7 @@ static void otto_pie_930x_write_action(u32 r[],  struct pie_rule *pr)
 	r[17] |= ((u32)(pr->tagst_data) & 0xf) << 28;
 	r[17] |= ((u32)(pr->nopri_data) & 0x7) << 25;
 	r[17] |= pr->bypass_ibc_sc ? BIT(16) : 0;
+	r[17] |= ((u32)pr->meta_data_act) << 8;
 }
 
 void otto_pie_930x_rule_dump_raw(u32 r[])
@@ -2624,9 +2699,10 @@ void otto_pie_930x_rule_dump_raw(u32 r[])
 
 static int otto_pie_930x_rule_write(struct otto_dsa_priv *priv, int idx, struct pie_rule *pr)
 {
-	u32 r[19] = {};
+	const enum rtl930x_template_field_id *tmpl;
 	int block = idx / PIE_BLOCK_SIZE;
 	int tbl, template, err;
+	u32 r[19] = {};
 	u32 t_select;
 
 	if (idx < 0 || idx >= priv->pie->n_blocks * PIE_BLOCK_SIZE || pr->tid > 1)
@@ -2638,12 +2714,13 @@ static int otto_pie_930x_rule_write(struct otto_dsa_priv *priv, int idx, struct 
 		if (err)
 			return err;
 		template = (t_select >> (pr->tid * 4)) & 0xf;
-		if (template >= ARRAY_SIZE(rtl930x_fixed_templates))
+		tmpl = otto_pie_930x_template(template);
+		if (!tmpl)
 			return -EOPNOTSUPP;
 
 		pr_debug("%s: %d, t_select: %08x\n", __func__, idx, t_select);
 		otto_pie_930x_write_fixed_fields(r, pr);
-		otto_pie_930x_write_templated(r, pr, rtl930x_fixed_templates[template]);
+		otto_pie_930x_write_templated(r, pr, tmpl);
 		otto_pie_930x_write_action(r, pr);
 	}
 
@@ -2691,27 +2768,25 @@ static void otto_pie_930x_rule_rollback(struct otto_dsa_priv *priv, struct pie_r
 
 static bool otto_pie_930x_templ_has(int t, enum rtl930x_template_field_id field_type)
 {
-	if (t < 0 || t >= ARRAY_SIZE(rtl930x_fixed_templates))
+	const enum rtl930x_template_field_id *tmpl = otto_pie_930x_template(t);
+
+	if (!tmpl)
 		return false;
 
-	for (int i = 0; i < N_FIXED_FIELDS; i++) {
-		enum rtl930x_template_field_id ft = rtl930x_fixed_templates[t][i];
-
-		if (field_type == ft)
+	for (int i = 0; i < N_FIXED_FIELDS; i++)
+		if (field_type == tmpl[i])
 			return true;
-	}
 
 	return false;
 }
 
-/* Verify that the rule pr is compatible with a given template t in block
+/* Verify that the rule pr is compatible with a given template t.
  * Note that this function is SoC specific since the values of e.g. RTL930X_TEMPLATE_FIELD_SIP0
  * depend on the SoC
  */
-static int otto_pie_930x_verify_template(struct otto_dsa_priv *priv,
-					 struct pie_rule *pr, int t, int block)
+static int otto_pie_930x_verify_template(struct pie_rule *pr, int t)
 {
-	if (t < 0 || t >= ARRAY_SIZE(rtl930x_fixed_templates))
+	if (!otto_pie_930x_template(t))
 		return -1;
 
 	if (!pr->is_ipv6 && pr->sip_m && !otto_pie_930x_templ_has(t, RTL930X_TEMPLATE_FIELD_SIP0))
@@ -2747,6 +2822,13 @@ static int otto_pie_930x_verify_template(struct otto_dsa_priv *priv,
 	if (pr->itag_m && !otto_pie_930x_templ_has(t, RTL930X_TEMPLATE_FIELD_VLAN))
 		return -1;
 
+	if (pr->meta_data_m && !otto_pie_930x_templ_has(t, RTL930X_TEMPLATE_FIELD_META_DATA))
+		return -1;
+
+	if ((pr->vacl_drop_hit_m || pr->vacl_redir_hit_m) &&
+	    !otto_pie_930x_templ_has(t, RTL930X_TEMPLATE_FIELD_PKT_INFO))
+		return -1;
+
 	if (pr->sport_m && !otto_pie_930x_templ_has(t, RTL930X_TEMPLATE_FIELD_L4_SPORT))
 		return -1;
 
@@ -2756,9 +2838,62 @@ static int otto_pie_930x_verify_template(struct otto_dsa_priv *priv,
 	if (pr->icmp_igmp_m && !otto_pie_930x_templ_has(t, RTL930X_TEMPLATE_FIELD_L4_SPORT))
 		return -1;
 
+	for (int w = 0; w < 2; w++)
+		if (((pr->spm_m >> (16 * w)) & 0xffff) &&
+		    !otto_pie_930x_templ_has(t, RTL930X_TEMPLATE_FIELD_SPM0 + w))
+			return -1;
+
 	/* TODO: Check more */
 
-	return otto_pie_find_free_slot(priv, block);
+	return 0;
+}
+
+/* Writes a rule to entry @idx, which the caller keeps reserved out of the tc
+ * allocator. A failed write empties the entry again.
+ */
+static int otto_pie_930x_rule_install(struct otto_dsa_priv *priv, struct pie_rule *pr, int idx)
+{
+	int block = idx / PIE_BLOCK_SIZE;
+	u32 phase_ctrl, t_select;
+	int j, t, err;
+
+	if (idx < 0 || idx >= priv->pie->n_blocks * PIE_BLOCK_SIZE)
+		return -EINVAL;
+
+	err = regmap_read(priv->map, RTL930X_PIE_BLK_PHASE_CTRL, &phase_ctrl);
+	if (err)
+		return err;
+
+	err = regmap_read(priv->map, RTL930X_PIE_BLK_TMPLTE_CTRL(block), &t_select);
+	if (err)
+		return err;
+
+	for (j = 0; j < 2; j++) {
+		t = (t_select >> (j * 4)) & 0xf;
+		if (!otto_pie_930x_verify_template(pr, t))
+			break;
+	}
+	if (j == 2)
+		return -EOPNOTSUPP;
+
+	guard(mutex)(&priv->pie_mutex);
+
+	pr->phase = (phase_ctrl & BIT(block)) ? PHASE_IACL : PHASE_VACL;
+	pr->valid = true;
+	pr->tid = j;
+	pr->tid_m = 0x1;
+	pr->id = idx;
+
+	err = otto_pie_930x_rule_write(priv, idx, pr);
+	if (!err)
+		err = otto_pie_930x_lookup_enable(priv, idx);
+	if (err) {
+		struct pie_rule none = {};
+
+		otto_pie_930x_rule_write(priv, idx, &none);
+	}
+
+	return err;
 }
 
 static int otto_pie_930x_rule_add(struct otto_dsa_priv *priv, struct pie_rule *pr)
@@ -2791,9 +2926,11 @@ static int otto_pie_930x_rule_add(struct otto_dsa_priv *priv, struct pie_rule *p
 			pr_debug("Testing block %d, template %d, template id %d\n", block, j, t);
 			pr_debug("%s: %08x\n",
 				 __func__, t_select);
-			idx = otto_pie_930x_verify_template(priv, pr, t, block);
-			if (idx >= 0)
-				break;
+			if (!otto_pie_930x_verify_template(pr, t)) {
+				idx = otto_pie_find_free_slot(priv, block);
+				if (idx >= 0)
+					break;
+			}
 		}
 		if (j < 2)
 			break;
@@ -2905,6 +3042,7 @@ static void otto_pie_930x_rule_rm(struct otto_dsa_priv *priv, struct pie_rule *p
 
 static int otto_pie_930x_init(struct otto_dsa_priv *priv)
 {
+	u8 fields[N_FIXED_FIELDS];
 	u32 template_selectors;
 	int err;
 
@@ -2925,8 +3063,25 @@ static int otto_pie_930x_init(struct otto_dsa_priv *priv)
 	if (err)
 		return err;
 
-	/* Assign blocks 0-7 to VACL phase (bit = 0), blocks 8-15 to IACL (bit = 1) */
-	regmap_write(priv->map, RTL930X_PIE_BLK_PHASE_CTRL, 0xff00);
+	/* Assign blocks 0-7 and 14 to VACL (bit = 0), blocks 8-13 and 15 to IACL (bit = 1) */
+	err = regmap_write(priv->map, RTL930X_PIE_BLK_PHASE_CTRL,
+			   0xff00 & ~BIT(RTL930X_GATE_VACL_BLOCK));
+	if (err)
+		return err;
+
+	/* Ensure template 0 in VACL matches the original inner 802.1Q tag */
+	err = regmap_write_bits(priv->map, RTL930X_PIE_CTRL,
+				RTL930X_PIE_CTRL_V_TMPLTE0_IOTAG_FMT |
+				RTL930X_PIE_CTRL_V_TMPLTE0_IOTAG_SEL, 0);
+	if (err)
+		return err;
+
+	/* Keep non-gate blocks in group 0 so bootloader state cannot collide with the gate */
+	for (int i = 0; i < RTL930X_GATE_VACL_BLOCK; i++) {
+		err = regmap_write(priv->map, RTL930X_PIE_BLK_GROUP_CTRL(i), 0);
+		if (err)
+			return err;
+	}
 
 	/* Enable predefined templates 0, 1 for first quarter of all blocks */
 	template_selectors = 0 | (1 << 4);
@@ -2948,17 +3103,60 @@ static int otto_pie_930x_init(struct otto_dsa_priv *priv)
 	for (int i = priv->pie->n_blocks * 3 / 4; i < priv->pie->n_blocks; i++)
 		regmap_write(priv->map, RTL930X_PIE_BLK_TMPLTE_CTRL(i), template_selectors);
 
+	for (int i = 0; i < N_FIXED_FIELDS; i++)
+		fields[i] = rtl930x_gate_template[i];
+	err = otto_pie_user_template_write(priv,
+					   RTL930X_PIE_TMPLTE_CTRL(RTL930X_GATE_TEMPLATE),
+					   fields);
+	if (err) {
+		dev_err(priv->dev, "PIE user template %d not set up\n",
+			RTL930X_GATE_TEMPLATE);
+		return err;
+	}
+
+	/* Block 14 (PHASE_VACL, template 0) sets metadata for allowed tags in
+	 * its own group so tc rules in group 0 remain independent.
+	 */
+	err = regmap_write(priv->map, RTL930X_PIE_BLK_TMPLTE_CTRL(RTL930X_GATE_VACL_BLOCK), 0);
+	if (err)
+		return err;
+	err = regmap_write(priv->map, RTL930X_PIE_BLK_GROUP_CTRL(RTL930X_GATE_VACL_BLOCK),
+			   RTL930X_GATE_VACL_BLOCK << 4);
+	if (err)
+		return err;
+
+	/* Block 15 (PHASE_IACL, user template 9: META_DATA, PKT_INFO, SPM)
+	 * traps unmatched tagged router-MAC frames in its own group.
+	 */
+	err = regmap_write(priv->map, RTL930X_PIE_BLK_TMPLTE_CTRL(RTL930X_GATE_IACL_BLOCK),
+			   RTL930X_GATE_TEMPLATE | (RTL930X_GATE_TEMPLATE << 4));
+	if (err)
+		return err;
+	err = regmap_write(priv->map, RTL930X_PIE_BLK_GROUP_CTRL(RTL930X_GATE_IACL_BLOCK),
+			   RTL930X_GATE_IACL_BLOCK << 4);
+	if (err)
+		return err;
+
+	BUILD_BUG_ON(RTL930X_GATE_VACL_BLOCK * PIE_BLOCK_SIZE != RTL930X_PIE_FLOW_END);
+	bitmap_set(priv->pie_use_bm, RTL930X_GATE_VACL_BLOCK * PIE_BLOCK_SIZE,
+		   2 * PIE_BLOCK_SIZE);
+
 	return 0;
 }
 
 const struct otto_pie_cfg otto_pie_930x_cfg = {
 	.cls_flower = true,
+	.gate_first = RTL930X_GATE_VACL_BLOCK * PIE_BLOCK_SIZE,
+	.gate_rules = PIE_BLOCK_SIZE,
+	.gate_trap_idx = RTL930X_GATE_IACL_BLOCK * PIE_BLOCK_SIZE,
 	.n_blocks = 16,
 	.rule_id_is_log_counter = true,
 
 	.init = otto_pie_930x_init,
 	.rule_add = otto_pie_930x_rule_add,
+	.rule_install = otto_pie_930x_rule_install,
 	.rule_rm = otto_pie_930x_rule_rm,
+	.rule_write = otto_pie_930x_rule_write,
 };
 
 /* RTL931X */
