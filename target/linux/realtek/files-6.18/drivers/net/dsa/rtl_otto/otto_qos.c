@@ -107,6 +107,8 @@
 #define RTL930X_FC_PORT_EGR_DROP_REF_RXCNGST	BIT(1)
 #define RTL930X_FC_Q_EGR_DROP_THR(queue, set)	(0x791C + ((((queue) << 2) + (set)) << 2))
 #define RTL930X_FC_Q_EGR_DROP_THR_ON_MASK	GENMASK(27, 16)
+#define RTL930X_FC_Q_EGR_DROP_THR_OFF_MASK	GENMASK(11, 0)
+#define RTL930X_FC_Q_EGR_DROP_THR_QUEUES	12
 #define RTL930X_FC_Q_EGR_DROP_THR_SETS		4
 #define RTL930X_SWRED_PORT_CTRL			(0x7A04)
 #define RTL930X_SWRED_QUEUE_DROP_CTRL(queue, dp) \
@@ -649,17 +651,20 @@ static void otto_qos_930x_set_scheduling_queue_weights(struct otto_dsa_priv *pri
 static void otto_qos_930x_set_fc_thresholds(struct otto_dsa_priv *priv)
 {
 	u32 mask = RTL930X_FC_GLB_THR_ON_MASK | RTL930X_FC_GLB_THR_OFF_MASK;
+	int num_user_ports = otto_dsa_num_user_ports(priv);
+	u32 hi, lo, q_on, q_off, q_thr;
 	bool few_ports;
-	u32 hi, lo;
+	int hi_on;
 
 	/* The vendor SDK sets these per board profile. Its 8x10G profile gives the global pool
 	 * more of the packet buffer than its 24G+4x10G and 24x2.5G+2x10G profiles, as fewer
 	 * ports need less reserve. Take the 8x10G values for up to 8 user ports and the values
 	 * the larger profiles share otherwise.
 	 */
-	few_ports = otto_dsa_num_user_ports(priv) <= 8;
+	few_ports = num_user_ports <= 8;
+	hi_on = few_ports ? 0xa20 : 0x890;
 
-	hi = FIELD_PREP(RTL930X_FC_GLB_THR_ON_MASK, few_ports ? 0xa20 : 0x890) |
+	hi = FIELD_PREP(RTL930X_FC_GLB_THR_ON_MASK, hi_on) |
 	     FIELD_PREP(RTL930X_FC_GLB_THR_OFF_MASK, few_ports ? 0x9d0 : 0x778);
 	lo = FIELD_PREP(RTL930X_FC_GLB_THR_ON_MASK, few_ports ? 0x958 : 0x5d4) |
 	     FIELD_PREP(RTL930X_FC_GLB_THR_OFF_MASK, few_ports ? 0x908 : 0x4bc);
@@ -668,6 +673,25 @@ static void otto_qos_930x_set_fc_thresholds(struct otto_dsa_priv *priv)
 	regmap_update_bits(priv->map, RTL930X_FC_GLB_LO_THR, mask, lo);
 	regmap_update_bits(priv->map, RTL930X_FC_GLB_FCOFF_HI_THR, mask, hi);
 	regmap_update_bits(priv->map, RTL930X_FC_GLB_FCOFF_LO_THR, mask, lo);
+
+	/* Under congestion every queue loses what exceeds its threshold. The reset default
+	 * of 52/36 pages drops short bursts on idle ports. Divide the upper global threshold
+	 * across the user ports with a floor of 78/68 pages (matching the SDK's 28-port
+	 * profile) and use a divisor of at least 8 so all eight queues of one port fit into the
+	 * global pool. The CPU port uses separate registers and stays at its default.
+	 */
+	q_on = max(hi_on / max(num_user_ports, 8), 0x4e);
+	q_off = q_on * 7 / 8;
+	q_thr = FIELD_PREP(RTL930X_FC_Q_EGR_DROP_THR_ON_MASK, q_on) |
+		FIELD_PREP(RTL930X_FC_Q_EGR_DROP_THR_OFF_MASK, q_off);
+
+	for (int queue = 0; queue < RTL930X_FC_Q_EGR_DROP_THR_QUEUES; queue++)
+		for (int set = 0; set < RTL930X_FC_Q_EGR_DROP_THR_SETS; set++)
+			regmap_update_bits(priv->map,
+					   RTL930X_FC_Q_EGR_DROP_THR(queue, set),
+					   RTL930X_FC_Q_EGR_DROP_THR_ON_MASK |
+					   RTL930X_FC_Q_EGR_DROP_THR_OFF_MASK,
+					   q_thr);
 
 	/* egress drop thresholds and RED only act once the buffer holds more pages than this */
 	regmap_update_bits(priv->map, RTL930X_FC_GLB_SYS_UTIL_THR,
