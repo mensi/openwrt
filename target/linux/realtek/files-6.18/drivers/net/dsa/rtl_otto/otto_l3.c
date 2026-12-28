@@ -103,6 +103,7 @@
 #include <net/netevent.h>
 #include <net/nexthop.h>
 #include <net/sock.h>
+#include <net/switchdev.h>
 #include <uapi/linux/rtnetlink.h>
 
 #include "otto_fdb.h"
@@ -1275,6 +1276,23 @@ static void otto_l3_bridge_work_do(struct work_struct *work)
 	otto_l3_offers_add(ctrl, &offers);
 	mutex_unlock(&ctrl->resource_lock);
 	rtnl_unlock();
+}
+
+/* Whether frames in @vid reach Linux on a bridge with VLAN filtering: the
+ * bridge itself is a member, and they come out on its upper for @vid where
+ * they leave tagged to it, or on the bridge itself, where untagged
+ */
+bool otto_l3_bridge_accepts_vid(const struct net_device *br, u16 vid, bool upper)
+{
+	struct bridge_vlan_info info;
+
+	if (br_vlan_get_info_rcu(br, vid, &info) || !(info.flags & BRIDGE_VLAN_INFO_BRENTRY))
+		return false;
+
+	if (info.flags & BRIDGE_VLAN_INFO_UNTAGGED)
+		return br->flags & IFF_UP;
+
+	return upper;
 }
 
 /* Write the routes again whose PIE rule leaves out other ports now, as a port
@@ -3595,7 +3613,10 @@ void otto_l3_remove(struct otto_dsa_priv *priv)
 		ctrl->inet6addr_nb.notifier_call = NULL;
 	}
 #endif
-	otto_l3pie_unregister_notifier(ctrl);
+	if (ctrl->sw_nb.notifier_call) {
+		unregister_switchdev_blocking_notifier(&ctrl->sw_nb);
+		ctrl->sw_nb.notifier_call = NULL;
+	}
 	if (ctrl->ne_nb.notifier_call) {
 		unregister_netevent_notifier(&ctrl->ne_nb);
 		ctrl->ne_nb.notifier_call = NULL;
@@ -3811,6 +3832,45 @@ void otto_l3_fast_aged(struct otto_dsa_priv *priv)
 		queue_work(priv->wq, &ctrl->fast_age_work);
 }
 
+static void otto_l3_isolation_work_do(struct work_struct *work)
+{
+	struct otto_l3_ctrl *ctrl = container_of(to_delayed_work(work), struct otto_l3_ctrl,
+						 isolation_work);
+	int err;
+
+	/* What queued the work may still hold RTNL: the gate and routes read
+	 * bridges and uppers only once their change is complete.
+	 */
+	rtnl_lock();
+	mutex_lock(&ctrl->resource_lock);
+	err = otto_l3pie_gate_sync(ctrl);
+	err = otto_l3pie_isolation_sync(ctrl) ?: err;
+	mutex_unlock(&ctrl->resource_lock);
+	rtnl_unlock();
+
+	/* No further change may come that would write what failed */
+	if (err)
+		queue_delayed_work(ctrl->priv->wq, &ctrl->isolation_work, 5 * HZ);
+}
+
+/* The VLANs of a bridge itself decide, with its uppers, which VLANs the tag
+ * gate lets through. DSA passes on none of their flag changes, such as a new
+ * PVID. The notifier comes before the change is complete, the work after.
+ */
+static int otto_l3_switchdev_notifier(struct notifier_block *nb, unsigned long event,
+				      void *ptr)
+{
+	struct otto_l3_ctrl *ctrl = container_of(nb, struct otto_l3_ctrl, sw_nb);
+	struct switchdev_notifier_port_obj_info *info = ptr;
+
+	if ((event == SWITCHDEV_PORT_OBJ_ADD || event == SWITCHDEV_PORT_OBJ_DEL) &&
+	    info->obj->id == SWITCHDEV_OBJ_ID_PORT_VLAN &&
+	    netif_is_bridge_master(switchdev_notifier_info_to_dev(&info->info)))
+		otto_l3_isolation_changed(ctrl->priv);
+
+	return NOTIFY_DONE;
+}
+
 int otto_l3_probe(struct device *dev, struct otto_dsa_priv *priv)
 {
 	const struct of_device_id *match;
@@ -3838,9 +3898,13 @@ int otto_l3_probe(struct device *dev, struct otto_dsa_priv *priv)
 	disable_work(&ctrl->bridge_work);
 	INIT_DELAYED_WORK(&ctrl->l2_wait_work, otto_l3_l2_wait_work_do);
 	disable_delayed_work(&ctrl->l2_wait_work);
-	err = otto_l3pie_isolation_init(ctrl);
-	if (err)
-		return err;
+	INIT_DELAYED_WORK(&ctrl->isolation_work, otto_l3_isolation_work_do);
+	disable_delayed_work(&ctrl->isolation_work);
+	if (priv->pie) {
+		err = otto_l3pie_gate_init(ctrl);
+		if (err)
+			return err;
+	}
 	INIT_WORK(&ctrl->fwd_report_work, otto_l3_fwd_report_work_do);
 	INIT_WORK(&ctrl->fwd_work, otto_l3_fwd_work_do);
 	disable_work(&ctrl->fwd_work);
@@ -3921,10 +3985,14 @@ int otto_l3_probe(struct device *dev, struct otto_dsa_priv *priv)
 	}
 #endif
 
-	err = otto_l3pie_register_notifier(ctrl);
-	if (err) {
-		otto_l3_remove(priv);
-		return dev_err_probe(dev, err, "Failed to register switchdev notifier\n");
+	if (priv->pie && priv->pie->regions[OTTO_PIE_GATE].n) {
+		ctrl->sw_nb.notifier_call = otto_l3_switchdev_notifier;
+		err = register_switchdev_blocking_notifier(&ctrl->sw_nb);
+		if (err) {
+			ctrl->sw_nb.notifier_call = NULL;
+			otto_l3_remove(priv);
+			return dev_err_probe(dev, err, "Failed to register switchdev notifier\n");
+		}
 	}
 
 	/* Before the FIB notifier, so that no route forwards in hardware while

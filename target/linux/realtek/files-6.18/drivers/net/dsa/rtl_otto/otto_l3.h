@@ -283,6 +283,7 @@ bool otto_l3_route_has_gateway(const struct otto_l3_route *r);
 void otto_l3_route_refresh_gateway(struct otto_l3_ctrl *ctrl, struct otto_l3_route *r);
 int otto_l3_mask6_len(const struct in6_addr *mask);
 struct dentry *otto_l3_dbgfs_root(struct otto_l3_ctrl *ctrl);
+bool otto_l3_bridge_accepts_vid(const struct net_device *br, u16 vid, bool upper);
 
 /* Common helpers used by the table backend. */
 bool otto_l3_route_offloaded(struct otto_l3_ctrl *ctrl);

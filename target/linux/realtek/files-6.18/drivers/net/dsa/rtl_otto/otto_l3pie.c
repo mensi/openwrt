@@ -16,7 +16,6 @@
 #include <linux/rtnetlink.h>
 #include <linux/seq_file.h>
 #include <net/ipv6.h>
-#include <net/switchdev.h>
 
 #include "otto_dsa.h"
 #include "otto_iso.h"
@@ -1029,23 +1028,6 @@ static void otto_l3pie_gate_allow(struct otto_l3_ctrl *ctrl, int port, u32 key)
 			      "tag gate full, more VLANs on the switch's ports go through the CPU\n");
 }
 
-/* Whether frames in @vid reach Linux on a bridge with VLAN filtering: the
- * bridge itself is a member, and they come out on its upper for @vid where
- * they leave tagged to it, or on the bridge itself, where untagged
- */
-static bool otto_l3pie_bridge_accepts_vid(const struct net_device *br, u16 vid, bool upper)
-{
-	struct bridge_vlan_info info;
-
-	if (br_vlan_get_info_rcu(br, vid, &info) || !(info.flags & BRIDGE_VLAN_INFO_BRENTRY))
-		return false;
-
-	if (info.flags & BRIDGE_VLAN_INFO_UNTAGGED)
-		return br->flags & IFF_UP;
-
-	return upper;
-}
-
 /* What Linux routes from each port, and the ports whose other frames the gate
  * traps, which it returns. A standalone port, or its LAG, routes the tagged
  * frames of its 802.1Q uppers, and its untagged ones itself. A port of a
@@ -1083,7 +1065,7 @@ static u64 otto_l3pie_gate_collect(struct otto_l3_ctrl *ctrl)
 			any_ports |= BIT_ULL(dp->index);
 			tagged = false;
 			if (!br_vlan_get_pvid_rcu(dev, &pvid) && pvid &&
-			    otto_l3pie_bridge_accepts_vid(dev, pvid, false))
+			    otto_l3_bridge_accepts_vid(dev, pvid, false))
 				otto_l3pie_gate_allow(ctrl, dp->index, pvid);
 		} else {
 			tag_ports |= BIT_ULL(dp->index);
@@ -1103,7 +1085,7 @@ static u64 otto_l3pie_gate_collect(struct otto_l3_ctrl *ctrl)
 			if (tagged)
 				otto_l3pie_gate_allow(ctrl, dp->index,
 						      vid | OTTO_L3PIE_GATE_TAGGED);
-			else if (otto_l3pie_bridge_accepts_vid(dev, vid, true))
+			else if (otto_l3_bridge_accepts_vid(dev, vid, true))
 				otto_l3pie_gate_allow(ctrl, dp->index, vid);
 		}
 	}
@@ -1125,7 +1107,7 @@ static u64 otto_l3pie_gate_collect(struct otto_l3_ctrl *ctrl)
  * rows decide, and after them traps the other frames from those ports to the
  * CPU, which routes or drops them as Linux does.
  */
-static int otto_l3pie_gate_sync(struct otto_l3_ctrl *ctrl)
+int otto_l3pie_gate_sync(struct otto_l3_ctrl *ctrl)
 {
 	struct otto_dsa_priv *priv = ctrl->priv;
 	int err, shut;
@@ -1156,21 +1138,13 @@ static int otto_l3pie_gate_sync(struct otto_l3_ctrl *ctrl)
 }
 
 /* A forwarding PIE rule leaves out the ports that cannot reach every port its
- * gateway may be on; write those whose set has changed again, and the tag gate.
+ * gateway may be on; write those whose set has changed again.
  */
-static void otto_l3pie_isolation_work(struct work_struct *work)
+int otto_l3pie_isolation_sync(struct otto_l3_ctrl *ctrl)
 {
-	struct otto_l3_ctrl *ctrl = container_of(to_delayed_work(work), struct otto_l3_ctrl,
-						 isolation_work);
 	struct otto_l3_route *r;
-	int err;
+	int err = 0;
 
-	/* What queued the work may still hold RTNL: the gate reads bridges and
-	 * uppers only once their change is complete
-	 */
-	rtnl_lock();
-	mutex_lock(&ctrl->resource_lock);
-	err = otto_l3pie_gate_sync(ctrl);
 	list_for_each_entry(r, &ctrl->routes_list, list) {
 		if (r->is_host_route || r->row < FIRST_PREFIX_ROW || !r->attr.valid ||
 		    r->attr.action != ROUTE_ACT_FORWARD || otto_l3_row_frozen(ctrl, r))
@@ -1191,67 +1165,18 @@ static void otto_l3pie_isolation_work(struct work_struct *work)
 		    otto_iso_83xx_ingress_blocked(ctrl->priv, r->nh.fdb.port))
 			err = otto_l3_route_rewrite(ctrl, r) ?: err;
 	}
-	mutex_unlock(&ctrl->resource_lock);
-	rtnl_unlock();
-
-	/* No further change may come that would write what failed */
-	if (err)
-		queue_delayed_work(ctrl->priv->wq, &ctrl->isolation_work, 5 * HZ);
+	return err;
 }
 
-int otto_l3pie_isolation_init(struct otto_l3_ctrl *ctrl)
+int otto_l3pie_gate_init(struct otto_l3_ctrl *ctrl)
 {
 	struct otto_dsa_priv *priv = ctrl->priv;
-
-	INIT_DELAYED_WORK(&ctrl->isolation_work, otto_l3pie_isolation_work);
-	disable_delayed_work(&ctrl->isolation_work);
 
 	return otto_pie_set_init(priv, &ctrl->gate, OTTO_PIE_GATE, otto_l3pie_gate_fill) ?:
 	       otto_pie_set_init(priv, &ctrl->gate_traps, OTTO_PIE_GATE_TRAP,
 				 otto_l3pie_gate_trap_fill) ?:
 	       otto_pie_set_init(priv, &ctrl->gate_shut, OTTO_PIE_GATE_SHUT,
 				 otto_l3pie_gate_trap_fill);
-}
-
-/* The VLANs of a bridge itself decide, with its uppers, which VLANs the tag
- * gate lets through. DSA passes on none of their flag changes, such as a new
- * PVID. The notifier comes before the change is complete, the work after.
- */
-static int otto_l3pie_switchdev_notifier(struct notifier_block *nb, unsigned long event,
-					 void *ptr)
-{
-	struct otto_l3_ctrl *ctrl = container_of(nb, struct otto_l3_ctrl, sw_nb);
-	struct switchdev_notifier_port_obj_info *info = ptr;
-
-	if ((event == SWITCHDEV_PORT_OBJ_ADD || event == SWITCHDEV_PORT_OBJ_DEL) &&
-	    info->obj->id == SWITCHDEV_OBJ_ID_PORT_VLAN &&
-	    netif_is_bridge_master(switchdev_notifier_info_to_dev(&info->info)))
-		otto_l3_isolation_changed(ctrl->priv);
-
-	return NOTIFY_DONE;
-}
-
-int otto_l3pie_register_notifier(struct otto_l3_ctrl *ctrl)
-{
-	int err;
-
-	if (!ctrl->priv->pie->regions[OTTO_PIE_GATE].n)
-		return 0;
-
-	ctrl->sw_nb.notifier_call = otto_l3pie_switchdev_notifier;
-	err = register_switchdev_blocking_notifier(&ctrl->sw_nb);
-	if (err)
-		ctrl->sw_nb.notifier_call = NULL;
-
-	return err;
-}
-
-void otto_l3pie_unregister_notifier(struct otto_l3_ctrl *ctrl)
-{
-	if (ctrl->sw_nb.notifier_call) {
-		unregister_switchdev_blocking_notifier(&ctrl->sw_nb);
-		ctrl->sw_nb.notifier_call = NULL;
-	}
 }
 
 int otto_l3pie_guards_init(struct otto_l3_ctrl *ctrl)
