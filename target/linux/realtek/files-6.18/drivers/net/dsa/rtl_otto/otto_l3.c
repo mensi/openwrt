@@ -3827,7 +3827,7 @@ static void otto_l3_isolation_work_do(struct work_struct *work)
 	mutex_lock(&ctrl->resource_lock);
 	err = otto_l3pie_gate_sync(ctrl);
 	if (ctrl->cfg->set_router_mac)
-		err = otto_l3tbl_router_mac_sync(ctrl) ?: err;
+		err = otto_l3tbl_router_mac_sync(ctrl, !err) ?: err;
 	else
 		err = otto_l3pie_isolation_sync(ctrl) ?: err;
 	mutex_unlock(&ctrl->resource_lock);

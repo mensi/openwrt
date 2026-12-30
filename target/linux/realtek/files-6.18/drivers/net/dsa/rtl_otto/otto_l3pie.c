@@ -1005,10 +1005,26 @@ static void otto_l3pie_gate_match(const struct otto_pie_set_rule *r, struct pie_
 		otto_l3pie_match_tagged(pr);
 }
 
-/* A VID to let through: the rule does nothing, but the trap no longer sees the frame */
+/* A VID to let through: on RTL83xx the rule does nothing so the trap behind
+ * it does not see the frame; with gate_meta, VACL matches the original
+ * 802.1Q tag and marks META_DATA bit 0 for the IACL trap.
+ */
 static void otto_l3pie_gate_fill(struct otto_dsa_priv *priv, const struct otto_pie_set_rule *r,
 				 struct pie_rule *pr)
 {
+	if (priv->pie->gate_meta) {
+		pr->phase = PHASE_VACL;
+		pr->frame_type = 2;
+		pr->frame_type_m = 2;
+		otto_l3pie_match_tagged(pr);
+		pr->otag_exist_m = true;
+		pr->itag = r->key & VLAN_VID_MASK;
+		pr->itag_m = VLAN_VID_MASK;
+		pr->meta_data_sel = true;
+		pr->meta_data_act = BIT(0);
+		return;
+	}
+
 	otto_l3pie_gate_match(r, pr);
 	pr->itag = r->key & VLAN_VID_MASK;
 	pr->itag_m = VLAN_VID_MASK;
@@ -1019,6 +1035,25 @@ static void otto_l3pie_gate_trap_fill(struct otto_dsa_priv *priv,
 {
 	otto_l3pie_gate_match(r, pr);
 	otto_l3pie_trap(priv, pr);
+	if (priv->pie->gate_meta) {
+		pr->phase = PHASE_IACL;
+		pr->vacl_drop_hit_m = true;
+		pr->vacl_redir_hit_m = true;
+		pr->meta_data = 0;
+		pr->meta_data_m = BIT(0);
+	}
+}
+
+static void otto_l3pie_gate_shut_fill(struct otto_dsa_priv *priv,
+				      const struct otto_pie_set_rule *r, struct pie_rule *pr)
+{
+	otto_l3pie_gate_match(r, pr);
+	otto_l3pie_trap(priv, pr);
+	if (priv->pie->gate_meta) {
+		pr->phase = PHASE_IACL;
+		pr->vacl_drop_hit_m = true;
+		pr->vacl_redir_hit_m = true;
+	}
 }
 
 static void otto_l3pie_gate_allow(struct otto_l3_ctrl *ctrl, int port, u32 key)
@@ -1062,6 +1097,8 @@ static u64 otto_l3pie_gate_collect(struct otto_l3_ctrl *ctrl)
 				tag_ports |= BIT_ULL(dp->index);
 				continue;
 			}
+			if (priv->pie->gate_meta)
+				continue;
 			any_ports |= BIT_ULL(dp->index);
 			tagged = false;
 			if (!br_vlan_get_pvid_rcu(dev, &pvid) && pvid &&
@@ -1126,7 +1163,8 @@ int otto_l3pie_gate_sync(struct otto_l3_ctrl *ctrl)
 	 */
 	ctrl->gate_shut.n = 0;
 	if (err)
-		otto_pie_set_want(&ctrl->gate_shut, 0, 0, ports);
+		otto_pie_set_want(&ctrl->gate_shut,
+				  priv->pie->gate_meta ? OTTO_L3PIE_GATE_TAGGED : 0, 0, ports);
 	shut = otto_pie_set_sync(priv, &ctrl->gate_shut);
 	if (err && !shut)
 		dev_err(ctrl->dev, "tag gate not written, its ports route through the CPU: %d\n",
@@ -1176,7 +1214,7 @@ int otto_l3pie_gate_init(struct otto_l3_ctrl *ctrl)
 	       otto_pie_set_init(priv, &ctrl->gate_traps, OTTO_PIE_GATE_TRAP,
 				 otto_l3pie_gate_trap_fill) ?:
 	       otto_pie_set_init(priv, &ctrl->gate_shut, OTTO_PIE_GATE_SHUT,
-				 otto_l3pie_gate_trap_fill);
+				 otto_l3pie_gate_shut_fill);
 }
 
 int otto_l3pie_guards_init(struct otto_l3_ctrl *ctrl)

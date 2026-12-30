@@ -943,9 +943,10 @@ static int otto_l3tbl_router_mac_add_port_uppers(struct otto_l3_ctrl *ctrl, int 
 }
 
 /* Populate rmac_want with exact (MAC, VID) entries for only the VLANs Linux
- * routes on each switch port. Called under RTNL.
+ * routes on each switch port. When @gate_ok is false, omit standalone and
+ * VLAN-unaware bridge entries that rely on the PIE tag gate. Called under RTNL.
  */
-static int otto_l3tbl_router_mac_collect(struct otto_l3_ctrl *ctrl)
+static int otto_l3tbl_router_mac_collect(struct otto_l3_ctrl *ctrl, bool gate_ok)
 {
 	struct otto_dsa_priv *priv = ctrl->priv;
 	struct dsa_port *dp;
@@ -967,6 +968,8 @@ static int otto_l3tbl_router_mac_collect(struct otto_l3_ctrl *ctrl)
 				continue;
 
 			if (!priv->ports[dp->index].vlan_filtering) {
+				if (!gate_ok)
+					continue;
 				vid = priv->ports[dp->index].unaware_vid;
 				if (vid && (dev->flags & IFF_UP) &&
 				    is_valid_ether_addr(dev->dev_addr)) {
@@ -1009,6 +1012,9 @@ static int otto_l3tbl_router_mac_collect(struct otto_l3_ctrl *ctrl)
 		if (netif_is_bridge_port(dev))
 			continue;
 
+		if (!gate_ok)
+			continue;
+
 		group = otto_lag_find_group_from_port(priv, dp->index);
 		if ((dev->flags & IFF_UP) && is_valid_ether_addr(dev->dev_addr))
 			n = otto_l3tbl_router_mac_add(ctrl, n, ether_addr_to_u64(dev->dev_addr),
@@ -1049,15 +1055,17 @@ static int otto_l3tbl_router_mac_collect(struct otto_l3_ctrl *ctrl)
 }
 
 /* Synchronize L3_ROUTER_MAC with rmac_want. Removals run before additions so
- * stale entries never widen matching during a transition. Called under RTNL.
+ * stale entries never widen matching during a transition. When @gate_ok is
+ * false (e.g. tag gate failed), standalone and VLAN-unaware entries are omitted
+ * from rmac_want so existing ones are removed immediately. Called under RTNL.
  */
-int otto_l3tbl_router_mac_sync(struct otto_l3_ctrl *ctrl)
+int otto_l3tbl_router_mac_sync(struct otto_l3_ctrl *ctrl, bool gate_ok)
 {
 	bool matched[MAX_ROUTER_MACS] = {}, synced;
 	struct otto_l3tbl_router_mac empty = {};
 	int n, err = 0;
 
-	n = otto_l3tbl_router_mac_collect(ctrl);
+	n = otto_l3tbl_router_mac_collect(ctrl, gate_ok);
 
 	mutex_lock(ctrl->lock);
 	synced = ctrl->rmac_synced;

@@ -91,7 +91,7 @@ int otto_l3tbl_930x_offload_resume(struct otto_l3_ctrl *ctrl);
 int otto_l3tbl_930x_routes_clear(struct otto_l3_ctrl *ctrl);
 int otto_l3tbl_930x_cpu_nh_setup(struct otto_l3_ctrl *ctrl);
 
-int otto_l3tbl_router_mac_sync(struct otto_l3_ctrl *ctrl);
+int otto_l3tbl_router_mac_sync(struct otto_l3_ctrl *ctrl, bool gate_ok);
 bool otto_l3tbl_host_shadowed(struct otto_l3_ctrl *ctrl, struct otto_l3_route *r);
 void otto_l3tbl_route_intf_put(struct otto_l3_ctrl *ctrl, struct otto_l3_route *r);
 int otto_l3tbl_mode_set(struct otto_l3_ctrl *ctrl, bool route_offload);

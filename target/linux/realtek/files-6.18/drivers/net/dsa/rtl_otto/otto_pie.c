@@ -2103,6 +2103,7 @@ static const u8 rtl930x_block_templates[][2] = {
 const struct otto_pie_cfg otto_pie_930x_cfg = {
 	.cls_flower = true,
 	.flow_first = RTL930X_PIE_FLOW_FIRST,
+	.gate_meta = true,
 	.group_blocks = 8,
 	.n_blocks = ARRAY_SIZE(rtl930x_block_templates),
 	.rule_id_is_log_counter = true,
@@ -2127,6 +2128,11 @@ const struct otto_pie_cfg otto_pie_930x_cfg = {
 	.write_action = otto_pie_930x_write_action,
 	.write_fixed_fields = otto_pie_930x_write_fixed_fields,
 	.tc_block_status = otto_pie_930x_tc_block_status,
+	.regions = {
+		[OTTO_PIE_GATE] = { PIE_ROW(RTL930X_GATE_VACL_BLOCK, 0), PIE_BLOCK_SIZE },
+		[OTTO_PIE_GATE_SHUT] = { PIE_ROW(RTL930X_GATE_IACL_BLOCK, 0), 1 },
+		[OTTO_PIE_GATE_TRAP] = { PIE_ROW(RTL930X_GATE_IACL_BLOCK, 1), 1 },
+	},
 };
 
 /* RTL931X */
